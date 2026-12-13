@@ -23,10 +23,9 @@ class MLP(nn.ModelChain):
             hidden_activations = [hidden_activations] * num_hidden_layers
         assert len(hidden_activations) == num_hidden_layers
 
-        chain = [
-            nn.Convert.to_precision(dtype),
-            nn.Convert.to_coopvec(),
-        ]
+        chain = [nn.Convert.to_precision(dtype)]
+        if dtype == nn.Real.half:
+            chain += [nn.Convert.to_coopvec()]
 
         if num_hidden_layers == 0:
             chain += [

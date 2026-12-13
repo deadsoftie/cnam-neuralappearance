@@ -9,17 +9,17 @@ network's). Steps are recorded as RTNAM records them: a block of steps per comma
 global barrier after each kernel, several blocks queued, the device waited for only at the end of an
 iteration, where the loss read back asynchronously sets the next loss scale. The loss is the SDK's
 L2 against a reference pyramid; its gradient reaches the network output without the channel mapping
-scale, as in the SDK. With a ``BsdfLoss`` the loss is the E2E BSDF loss instead, on the same texels;
-its gradient reaches the outputs the same way, minus the gradient at the reference pyramid when one
-is given (control variate). ``micro_batches`` above 1 averages the gradients of that many batches,
-drawn with the same weights, into one update (not in the SDK).
+scale, as in the SDK. A ``loss`` object replaces it (``TexelLoss``): it chooses the color mip
+distribution of the texel runs, fills its samples for the batch texels, runs the per-texel kernel
+whose output gradient reaches ``backward_texel`` the same way, and records its own update after the
+NTC update of the step.
 """
 
 from __future__ import annotations
 
 import time
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Protocol
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -70,8 +70,6 @@ class Settings:
     valid_channels: int = 8
     block_steps: int = 16
     blocks_in_flight: int = 8
-    train_latents: bool = True
-    micro_batches: int = 1
 
 
 @dataclass
@@ -80,6 +78,28 @@ class Iteration:
     loss: float
     loss_scale: float
     milliseconds_per_step: float
+    stats: dict | None = None
+
+
+class TexelLoss(Protocol):
+    """Loss of the trainer in place of the SDK L2. ``dispatch`` records a kernel into the step's command buffer."""
+
+    loss_divisor: float
+
+    def cdf(self, color_mips: Sequence[ColorMip]) -> list[float]:
+        """Color mip cdf of the texel runs, 16 entries. Called once, by the trainer, with its color mips."""
+
+    def train(self, network: dict, state: dict, loss_params: dict, step: int, dispatch: Callable) -> None:
+        """Samples for the batch texels and the per-texel kernel: ``texel_loss`` and ``backward_texel``."""
+
+    def update(self, encoder: spy.CommandEncoder, step: int, dispatch: Callable) -> None:
+        """Updates after the NTC update of ``step``."""
+
+    def record_stats(self, encoder: spy.CommandEncoder) -> None:
+        """Copies what ``read_stats`` needs, at the last step of an iteration."""
+
+    def read_stats(self) -> dict:
+        """Statistics of the last step of the last finished iteration."""
 
 
 def cosine(step: int, lr_max: float, steps: int) -> F32:
@@ -101,9 +121,8 @@ def adam_constants(s: Settings, loss_scale: float, step: float, lr: F32, seed: i
     }
 
 
-def mip_cdf(color_mips: Sequence[ColorMip]) -> list[float]:
-    """``mipInfos[].cdf``: pdf proportional to ``max(texels, 512)``, float32 as the SDK."""
-    pdf = [F32(max(w * h, 512)) for w, h, *_ in color_mips]
+def table(pdf: Sequence[F32]) -> list[float]:
+    """Float32 cdf of ``pdf`` as the SDK accumulates it, padded to 16 entries."""
     total = F32(0)
     for p in pdf:
         total = F32(total + p)
@@ -112,6 +131,16 @@ def mip_cdf(color_mips: Sequence[ColorMip]) -> list[float]:
         prev = F32(p / total + prev)
         cdf.append(float(prev))
     return cdf + [0.0] * (16 - len(cdf))
+
+
+def rtnam_cdf(num_mips: int) -> list[float]:
+    """RTNAM training level pdf ``floor(-log2(1 - u (1 - 2^-M)))``: P(l) proportional to 2^-l."""
+    return table([F32(2.0 ** -l) for l in range(num_mips)])
+
+
+def mip_cdf(color_mips: Sequence[ColorMip]) -> list[float]:
+    """``mipInfos[].cdf``: pdf proportional to ``max(texels, 512)``, float32 as the SDK."""
+    return table([F32(max(w * h, 512)) for w, h, *_ in color_mips])
 
 
 def mma_offsets(rows: int, cols: int) -> np.ndarray:
@@ -209,11 +238,10 @@ class Trainer:
         color_mips: Sequence[ColorMip],
         reference: Sequence[np.ndarray] | None,
         settings: Settings,
-        bsdf: Any = None,
+        loss: TexelLoss | None = None,
     ):
-        """``reference``: per color mip, shape (height, width, 8), the dense latent. The L2 loss uses it
-        rounded to FP16; a ``bsdf`` (E2E loss) uses it as given as control variate, or runs without one when
-        it is None."""
+        """``reference``: per color mip, shape (height, width, 8), the latent the L2 loss fits, rounded to FP16.
+        None with a ``loss``."""
         if settings.batch % settings.chunk or settings.batch % 32:
             raise ValueError('batch must be a multiple of the chunk and of 32')
         self.device = device
@@ -225,10 +253,9 @@ class Trainer:
         self.neural_mips = neural_mip_table(latents)
         self.grid_shapes = [(lat.shape[2], lat.shape[1]) for lat in latents]
         self.total_pixels = sum(w * h for w, h in self.grid_shapes)
-        if bsdf is None and reference is None:
-            raise ValueError('the L2 loss needs a reference')
-        self.bsdf = bsdf
-        self.control_variate = bsdf is not None and reference is not None
+        if (loss is None) == (reference is None):
+            raise ValueError('a reference for the L2 loss, none with a loss')
+        self.loss = loss
         self.encoder = None
         if reference is not None:
             if len(reference) != len(color_mips):
@@ -236,8 +263,7 @@ class Trainer:
             for (w, h, *_), ref in zip(color_mips, reference, strict=True):
                 if ref.shape != (h, w, 8):
                     raise ValueError(f'reference of shape {ref.shape}, expected {(h, w, 8)}')
-            dtype = np.float16 if bsdf is None else F32
-            reference_values = np.concatenate([np.asarray(r, dtype).astype(F32).ravel() for r in reference])
+            reference_values = np.concatenate([np.asarray(r, np.float16).astype(F32).ravel() for r in reference])
         else:
             reference_values = np.zeros(1, F32)
 
@@ -288,7 +314,7 @@ class Trainer:
         }
         self.sampling = {
             'texels': self.buffers['texels'],
-            'cdf': mip_cdf(color_mips),
+            'cdf': mip_cdf(color_mips) if loss is None else loss.cdf(color_mips),
             'num_mips': len(color_mips),
             'width': color_mips[0][0],
             'height': color_mips[0][1],
@@ -362,22 +388,17 @@ class Trainer:
 
         self.dispatch(m.ntc_clear_mask, self.state_fields, spy.grid(((self.total_pixels + 31) // 32,)))
         stage = STAGE_INT8 if quantize_int8 else STAGE_FP8
-        loss_params = {'gradient_scale': float(F32(self.loss_scale) / F32(s.batch * s.micro_batches)),
-                       'accumulate_latents': int(step < freeze_step and s.train_latents)}
+        loss_params = {'gradient_scale': float(F32(self.loss_scale) / F32(s.batch)),
+                       'accumulate_latents': int(step < freeze_step)}
         network = self.network(stage, half)
-        for micro in range(s.micro_batches):
-            if micro:
-                self.encoder.clear_buffer(self.buffers['grad_slots'])
-                self.encoder.global_barrier()
-            self.sampling['seed'] = self.rng.next_uint32()
-            self.dispatch(m.ntc_sample, self.sampling, spy.grid((s.batch,)))
-            if self.bsdf is None:
-                self.dispatch(m.ntc_train_texel, network, self.state_fields, loss_params, spy.grid((s.batch,)))
-            else:
-                self.bsdf.prepare(network, self.state_fields, self.dispatch)
-                self.bsdf.train(network, self.state_fields, loss_params, self.control_variate, self.dispatch)
-            self.dispatch(m.ntc_weight_chunk, self.state_fields, spy.grid((s.batch // s.chunk, NUM_PARAMS)))
-            self.dispatch(m.ntc_weight_sum, self.state_fields, int(micro > 0), spy.grid((NUM_PARAMS,)))
+        self.sampling['seed'] = self.rng.next_uint32()
+        self.dispatch(m.ntc_sample, self.sampling, spy.grid((s.batch,)))
+        if self.loss is None:
+            self.dispatch(m.ntc_train_texel, network, self.state_fields, loss_params, spy.grid((s.batch,)))
+        else:
+            self.loss.train(network, self.state_fields, loss_params, step, self.dispatch)
+        self.dispatch(m.ntc_weight_chunk, self.state_fields, spy.grid((s.batch // s.chunk, NUM_PARAMS)))
+        self.dispatch(m.ntc_weight_sum, self.state_fields, spy.grid((NUM_PARAMS,)))
 
         network_lr = cosine(step, s.network_learning_rate, s.steps)
         self.dispatch(m.ntc_network_adam, self.state_fields,
@@ -385,20 +406,25 @@ class Trainer:
                       spy.grid((NUM_PARAMS,)))
         if step == freeze_step:
             self.dispatch(m.ntc_freeze, self.state_fields, spy.grid((self.total_pixels * self.num_features,)))
-        elif step < freeze_step and s.train_latents:
+        elif step < freeze_step:
             grid_lr = cosine(step, s.grid_learning_rate, s.steps)
             self.dispatch(m.ntc_latent_adam, self.network(stage, half), self.state_fields,
                           adam_constants(s, self.loss_scale, step + 1, grid_lr, self.rng.next_uint32(), 0),
                           spy.grid((self.num_features // 2, self.total_pixels)))
 
+        if self.loss is not None:
+            self.loss.update(self.encoder, step, self.dispatch)
+
         self.step += 1
         if self.step == end:
             self.encoder.copy_buffer(self.loss_readback, 0, self.buffers['texel_loss'], 0, self.loss_readback.size)
+            if self.loss is not None:
+                self.loss.record_stats(self.encoder)
 
     def read_loss(self) -> float:
         """Loss of the last step of the last finished iteration; the device must have finished it."""
         loss = float(self.loss_readback.to_numpy().view(F32).astype(np.float64).sum()) / self.s.batch
-        divisor = self.s.valid_channels if self.bsdf is None else self.bsdf.loss_divisor
+        divisor = self.s.valid_channels if self.loss is None else self.loss.loss_divisor
         return float(F32(loss) / F32(divisor))
 
     def submit(self, steps: int) -> int:
@@ -426,7 +452,8 @@ class Trainer:
 
     def finish_iteration(self, start: float, steps: int, on_iteration: Callable[[Iteration], None] | None) -> None:
         loss = self.read_loss()
-        item = Iteration(self.step, loss, self.loss_scale, (time.perf_counter() - start) * 1000 / steps)
+        item = Iteration(self.step, loss, self.loss_scale, (time.perf_counter() - start) * 1000 / steps,
+                         None if self.loss is None else self.loss.read_stats())
         self.update_loss_scale(loss)
         self.history.append(item)
         if on_iteration:
@@ -435,7 +462,7 @@ class Trainer:
     def run(self, on_iteration: Callable[[Iteration], None] | None = None) -> list[Iteration]:
         """Steps in blocks of ``block_steps`` batches per command buffer, up to ``blocks_in_flight`` queued; the
         device is waited for only at the end of each iteration, where the loss scale changes."""
-        block = max(1, self.s.block_steps // self.s.micro_batches)
+        block = self.s.block_steps
         while self.step < self.s.steps:
             start, first, end = time.perf_counter(), self.step, self.iteration_end()
             in_flight: list[int] = []

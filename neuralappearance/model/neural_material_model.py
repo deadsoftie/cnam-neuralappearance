@@ -102,7 +102,9 @@ class NeuralModel:
         module: spy.Module,
         config: dict,
         reference_materials: ReferenceMaterials,
+        dtype: nn.Real = nn.Real.half,
     ):
+        """``dtype`` of the networks: half runs on CoopVec; float runs on plain arrays (gradient checks)."""
         self.module = module
         self.config = config
 
@@ -146,7 +148,7 @@ class NeuralModel:
         # the BSDF reflectance value.
         self.decoder = self._create_instanced_component(
             lambda _: BsdfDecoder(
-                nn.Real.half,
+                dtype,
                 self.config['model']['latents'],
                 self.config['model']['decoder'],
             ),
@@ -163,7 +165,7 @@ class NeuralModel:
             # latent textures before running inference.
             self.encoder = self._create_instanced_component(
                 lambda _: Encoder(
-                    nn.Real.half,
+                    dtype,
                     num_inputs,
                     self.config['model']['latents'],
                     self.config['model']['encoder'],
@@ -180,7 +182,7 @@ class NeuralModel:
         if self.config['model'].get('sampler') is not None:
             self.sampler = self._create_instanced_component(
                 lambda _: Sampler(
-                    nn.Real.half,
+                    dtype,
                     self.config['model']['latents'],
                     self.config['model']['sampler'],
                 ),
@@ -192,7 +194,7 @@ class NeuralModel:
         if self.config['model'].get('aux') is not None:
             self.aux = self._create_instanced_component(
                 lambda _: AuxDecoder(
-                    nn.Real.half,
+                    dtype,
                     self.config['model']['latents'],
                     self.config['model']['aux'],
                 ),
