@@ -63,6 +63,7 @@ class Settings:
     network_learning_rate: float = 0.005
     grid_learning_rate: float = 0.1
     batch: int = 64 * 1024
+    batch_schedule: tuple[int, ...] = ()
     beta1: float = 0.9
     beta2: float = 0.999
     epsilon: float = 1e-8
@@ -94,6 +95,9 @@ class TexelLoss(Protocol):
 
     def train(self, network: dict, state: dict, loss_params: dict, step: int, dispatch: Callable) -> None:
         """Samples for the batch texels and the per-texel kernel: ``texel_loss`` and ``backward_texel``."""
+
+    def resize(self, batch: int) -> None:
+        """Batch of the following steps, at most the batch it was built for. Called while the device is idle."""
 
     def update(self, encoder: spy.CommandEncoder, step: int, dispatch: Callable) -> None:
         """Updates after the NTC update of ``step``."""
@@ -279,9 +283,13 @@ class Trainer:
         loss: TexelLoss | None = None,
     ):
         """``reference``: per color mip, shape (height, width, 8), the latent the L2 loss fits, rounded to FP16.
-        None with a ``loss``."""
-        if settings.batch % settings.chunk or settings.batch % 32:
-            raise ValueError('batch must be a multiple of the chunk and of 32')
+        None with a ``loss``. ``settings.batch_schedule``: batch per stage, the stages splitting the steps equally
+        as RTNAM's batch schedule; empty for ``settings.batch`` throughout, which must be its largest batch."""
+        self.batches = tuple(settings.batch_schedule) or (settings.batch,)
+        if any(b <= 0 or b % settings.chunk or b % 32 for b in self.batches):
+            raise ValueError('every batch must be a positive multiple of the chunk and of 32')
+        if max(self.batches) != settings.batch:
+            raise ValueError('batch must be the largest batch of the schedule')
         self.device = device
         self.module = spy.Module.load_from_file(device, str(MODULE))
         self.s = settings
@@ -373,6 +381,25 @@ class Trainer:
         self.loss_scale = 256.0
         self.history: list[Iteration] = []
         self.early: list[dict] = []
+        self.batch = settings.batch
+        self.readback_batch = settings.batch
+        self.boundaries = [t for t in range(1, settings.steps) if self.batch_at(t) != self.batch_at(t - 1)]
+        self.set_batch(self.batch_at(0))
+
+    def batch_at(self, step: int) -> int:
+        """Batch of ``step``: RTNAM ``BatchInstanceScheduler`` periods."""
+        period = self.s.steps / len(self.batches)
+        return self.batches[min(int(step / period), len(self.batches) - 1)]
+
+    def set_batch(self, batch: int) -> None:
+        if batch != self.batch:
+            self.batch = batch
+            self.state_fields['batch'] = batch
+            if self.loss is not None:
+                self.loss.resize(batch)
+
+    def next_boundary(self, step: int) -> int:
+        return next((t for t in self.boundaries if t > step), self.s.steps)
 
     def network(self, stage: int, weight_start: int) -> dict:
         return network_uniforms(self.buffers['latents_q'], self.buffers['weights_q'], self.color_mips,
@@ -420,6 +447,8 @@ class Trainer:
         """Records the next step into ``self.encoder`` and advances the host state. At the end of an iteration
         also copies the step's texel losses for ``read_loss``; then and after each early step, the loss statistics."""
         s, m, step, end = self.s, self.module, self.step, self.iteration_end()
+        if self.batch_at(step) != self.batch:
+            raise RuntimeError(f'step {step} recorded at batch {self.batch}, scheduled {self.batch_at(step)}')
         if self.timing:
             self.timer.mark(self.encoder, 'start')
         freeze_step, fp8_step, int8_step = self.schedule()
@@ -437,16 +466,16 @@ class Trainer:
 
         self.dispatch(m.ntc_clear_mask, self.state_fields, spy.grid(((self.total_pixels + 31) // 32,)))
         stage = STAGE_INT8 if quantize_int8 else STAGE_FP8
-        loss_params = {'gradient_scale': float(F32(self.loss_scale) / F32(s.batch)),
+        loss_params = {'gradient_scale': float(F32(self.loss_scale) / F32(self.batch)),
                        'accumulate_latents': int(step < freeze_step)}
         network = self.network(stage, half)
         self.sampling['seed'] = self.rng.next_uint32()
-        self.dispatch(m.ntc_sample, self.sampling, spy.grid((s.batch,)))
+        self.dispatch(m.ntc_sample, self.sampling, spy.grid((self.batch,)))
         if self.loss is None:
-            self.dispatch(m.ntc_train_texel, network, self.state_fields, loss_params, spy.grid((s.batch,)))
+            self.dispatch(m.ntc_train_texel, network, self.state_fields, loss_params, spy.grid((self.batch,)))
         else:
             self.loss.train(network, self.state_fields, loss_params, step, self.dispatch)
-        self.dispatch(m.ntc_weight_chunk, self.state_fields, spy.grid((s.batch // s.chunk, NUM_PARAMS)))
+        self.dispatch(m.ntc_weight_chunk, self.state_fields, spy.grid((self.batch // s.chunk, NUM_PARAMS)))
         self.dispatch(m.ntc_weight_sum, self.state_fields, spy.grid((NUM_PARAMS,)))
 
         network_lr = cosine(step, s.network_learning_rate, s.steps)
@@ -468,18 +497,24 @@ class Trainer:
 
         self.step += 1
         if self.step == end:
-            self.encoder.copy_buffer(self.loss_readback, 0, self.buffers['texel_loss'], 0, self.loss_readback.size)
+            self.encoder.copy_buffer(self.loss_readback, 0, self.buffers['texel_loss'], 0, self.batch * 4)
+            self.readback_batch = self.batch
         if self.loss is not None and (self.step == end or self.step <= s.early_stats):
             self.loss.record_stats(self.encoder)
 
     def read_loss(self) -> float:
         """Loss of the last step of the last finished iteration; the device must have finished it."""
-        loss = float(self.loss_readback.to_numpy().view(F32).astype(np.float64).sum()) / self.s.batch
+        values = self.loss_readback.to_numpy().view(F32)[:self.readback_batch]
+        loss = float(values.astype(np.float64).sum()) / self.readback_batch
         divisor = self.s.valid_channels if self.loss is None else self.loss.loss_divisor
         return float(F32(loss) / F32(divisor))
 
     def submit(self, steps: int, timed: bool = False) -> int:
-        """Records ``steps`` steps into one command buffer and submits it. Returns its fence value."""
+        """Records ``steps`` steps of one batch stage into one command buffer and submits it. At the first step of a
+        stage, waits for the device before the batch changes. Returns its fence value."""
+        if self.batch_at(self.step) != self.batch:
+            self.fence.wait(self.fence_value)
+            self.set_batch(self.batch_at(self.step))
         self.encoder = self.device.create_command_encoder()
         self.timing = timed
         try:
@@ -519,7 +554,8 @@ class Trainer:
         """Steps in blocks of ``block_steps`` batches per command buffer, up to ``blocks_in_flight`` queued; the
         device is waited for only at the end of each iteration, where the loss scale changes. The first
         ``early_stats`` steps run one at a time, each followed by its loss statistics in ``early``; so do the
-        ``timing_steps`` steps from ``timing_start``, timed by ``timer``. Neither changes what is trained."""
+        ``timing_steps`` steps from ``timing_start``, timed by ``timer``. Neither changes what is trained. No block
+        crosses a batch stage."""
         block = self.s.block_steps
         while self.step < self.s.steps:
             start, first, end = time.perf_counter(), self.step, self.iteration_end()
@@ -533,7 +569,7 @@ class Trainer:
                     self.fence.wait(self.submit(1, timed=True))
                     self.timer.finish_step()
                     continue
-                stop = end
+                stop = min(end, self.next_boundary(self.step))
                 if self.timer is not None and self.step < self.s.timing_start:
                     stop = min(stop, self.s.timing_start)
                 if len(in_flight) == self.s.blocks_in_flight:

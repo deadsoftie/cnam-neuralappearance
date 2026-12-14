@@ -70,11 +70,11 @@ class JointSamples:
         (self.material,) = reference_materials
         if list(self.material.udims) != [1001]:
             raise ValueError(f'one material tile 1001 expected, found UDIMs {self.material.udims}')
+        self.device = device
         self.generator = FalcorBsdfDataGenerator(device, config, reference_materials, 'BsdfEncoding')
-        self.generator.sample_generator.reshape((1, batch))
         self.num_encoder_inputs = self.generator.num_encoder_inputs
         self.datagen_config = self.generator.datagen_config.copy()
-        self.tensor = spy.Tensor.empty(device, shape=(1, batch), dtype=self.generator.training_sample_type)
+        self.resize(batch)
         self.texture_resolution = spy.Tensor.from_numpy(
             device, np.array([self.material.texture_resolution], np.int32))
         self.module = spy.Module.load_from_file(device, str(MODULE))
@@ -85,6 +85,11 @@ class JointSamples:
             .type_conformances(reference_materials.conformances)
             .write(reference_materials.bind_scene)
             .map(texture_resolution=(0,), sg=(0, 1), sample=(0, 1)))
+
+    def resize(self, batch: int) -> None:
+        """Sample tensor and sample generator for ``batch`` samples; the generator draws new seeds from its stream."""
+        self.generator.sample_generator.reshape((1, batch))
+        self.tensor = spy.Tensor.empty(self.device, shape=(1, batch), dtype=self.generator.training_sample_type)
 
     def fill(self, texels: spy.Buffer, width: int, height: int, dispatch: Callable) -> None:
         """Directions, the target prefiltered for the level (one evaluation at mip 0) and encoder inputs."""
@@ -104,7 +109,8 @@ class JointLoss:
     def __init__(self, device: spy.Device, config: dict, reference_materials: Any, batch: int, steps: int,
                  link_weight: float, warmup: int = 0, chunk: int = 256, network_dtype: str = 'half',
                  start: Path | None = None):
-        """``network_dtype`` of E and D: ``half`` (CoopVec, training) or ``float`` (gradient checks)."""
+        """``batch``: the largest batch of the run, which sizes the buffers. ``network_dtype`` of E and D: ``half``
+        (CoopVec, training) or ``float`` (gradient checks)."""
         import neuralnetworks as nn
         from model import NeuralModel
         from training import LossFunction, TrainingTargets
@@ -117,7 +123,9 @@ class JointLoss:
         self.config = joint_config(config, batch)
         self.samples = JointSamples(device, self.config, reference_materials, batch)
         self.device = device
+        self.capacity = batch
         self.batch = batch
+        self.stats_batch = batch
         self.link_weight = float(link_weight)
         self.warmup = warmup
 
@@ -173,6 +181,16 @@ class JointLoss:
         dispatch(self.module.ntc_joint_moments, self.state, spy.grid((self.batch // self.state['chunk'], NUM_LATENTS)))
         dispatch(self.module.ntc_joint_variance, self.state, spy.grid((NUM_LATENTS,)))
 
+    def resize(self, batch: int) -> None:
+        if batch % self.state['chunk'] or not 0 < batch <= self.capacity:
+            raise ValueError(f'batch {batch}: a multiple of the chunk up to {self.capacity} expected')
+        self.batch = batch
+        self.samples.resize(batch)
+        self.state['batch'] = batch
+        self.state['decoder_scale'] = float(F32(self.gradient_scale) / F32(batch))
+        self.optimizer.set_batch_size(batch)
+        self.model.write_to_buffer()
+
     def update(self, encoder: spy.CommandEncoder, step: int, dispatch: Callable) -> None:
         self.optimizer.step(encoder)
         encoder.global_barrier()
@@ -180,17 +198,21 @@ class JointLoss:
         self.adam.learning_rate = self.learning_rate * self.lr_scheduler.get_scale(self.iteration)
 
     def record_stats(self, encoder: spy.CommandEncoder) -> None:
+        sizes = {'z_n': NUM_LATENTS, 'z_e': NUM_LATENTS, 'terms': len(TERMS)}
         for name, buffer in self.readback.items():
-            encoder.copy_buffer(buffer, 0, self.buffers[name], 0, buffer.size)
+            size = self.batch * sizes[name] * 4 if name in sizes else buffer.size
+            encoder.copy_buffer(buffer, 0, self.buffers[name], 0, size)
+        self.stats_batch = self.batch
 
     def read_stats(self) -> dict:
         """Batch means of the terms; per channel mean, std, min and max of z_N and z_E; the variance of this z_E,
         used by the next step."""
         values = {name: buffer.to_numpy().view(F32) for name, buffer in self.readback.items()}
-        terms = values['terms'].reshape(-1, len(TERMS)).astype(np.float64)
+        b = self.stats_batch
+        terms = values['terms'][:b * len(TERMS)].reshape(-1, len(TERMS)).astype(np.float64)
         stats = {name: float(terms[:, i].mean()) for i, name in enumerate(TERMS)}
         for name in ('z_n', 'z_e'):
-            z = values[name].reshape(-1, NUM_LATENTS).astype(np.float64)
+            z = values[name][:b * NUM_LATENTS].reshape(-1, NUM_LATENTS).astype(np.float64)
             stats[name] = {'mean': z.mean(0).tolist(), 'std': z.std(0, ddof=1).tolist(), 'min': z.min(0).tolist(),
                            'max': z.max(0).tolist()}
         stats['variance'] = values['variance'].astype(np.float64).tolist()
