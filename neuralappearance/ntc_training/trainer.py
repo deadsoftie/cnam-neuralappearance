@@ -70,6 +70,9 @@ class Settings:
     valid_channels: int = 8
     block_steps: int = 16
     blocks_in_flight: int = 8
+    early_stats: int = 0
+    timing_start: int = 0
+    timing_steps: int = 0
 
 
 @dataclass
@@ -96,10 +99,45 @@ class TexelLoss(Protocol):
         """Updates after the NTC update of ``step``."""
 
     def record_stats(self, encoder: spy.CommandEncoder) -> None:
-        """Copies what ``read_stats`` needs, at the last step of an iteration."""
+        """Copies what ``read_stats`` needs, at the last step of an iteration and after each early step."""
 
     def read_stats(self) -> dict:
-        """Statistics of the last step of the last finished iteration."""
+        """Statistics of the last step copied by ``record_stats``; the device must have finished it."""
+
+
+class Timer:
+    """GPU time between timestamps written after each recorded kernel of a step, summed per kernel name, and host
+    time spent recording the steps."""
+
+    CAPACITY = 256
+
+    def __init__(self, device: spy.Device):
+        self.pool = device.create_query_pool(type=spy.QueryType.timestamp, count=self.CAPACITY)
+        self.labels: list[str] = []
+        self.gpu: dict[str, float] = {}
+        self.host = 0.0
+        self.steps = 0
+
+    def mark(self, encoder: spy.CommandEncoder, label: str) -> None:
+        if len(self.labels) == self.CAPACITY:
+            raise RuntimeError(f'more than {self.CAPACITY} timestamps in one step')
+        encoder.write_timestamp(self.pool, len(self.labels))
+        self.labels.append(label)
+
+    def finish_step(self) -> None:
+        """Adds the timestamps of the step the device has finished."""
+        times = self.pool.get_timestamp_results(0, len(self.labels))
+        for label, t0, t1 in zip(self.labels[1:], times, times[1:]):
+            self.gpu[label] = self.gpu.get(label, 0.0) + t1 - t0
+        self.labels.clear()
+        self.pool.reset()
+        self.steps += 1
+
+    def summary(self) -> dict:
+        """Milliseconds per step: GPU time per kernel name, their sum, and host recording time."""
+        gpu = {label: t * 1000 / self.steps for label, t in self.gpu.items()}
+        return {'steps': self.steps, 'gpu_ms': gpu, 'gpu_total_ms': sum(gpu.values()),
+                'host_record_ms': self.host * 1000 / self.steps}
 
 
 def cosine(step: int, lr_max: float, steps: int) -> F32:
@@ -256,6 +294,12 @@ class Trainer:
         if (loss is None) == (reference is None):
             raise ValueError('a reference for the L2 loss, none with a loss')
         self.loss = loss
+        if settings.early_stats and (loss is None or not 0 < settings.early_stats <= settings.steps):
+            raise ValueError('early statistics need a loss and at most the run steps')
+        if not 0 <= settings.timing_start <= settings.timing_start + settings.timing_steps <= settings.steps:
+            raise ValueError('timed steps outside the run')
+        self.timer = Timer(device) if settings.timing_steps else None
+        self.timing = False
         self.encoder = None
         if reference is not None:
             if len(reference) != len(color_mips):
@@ -328,6 +372,7 @@ class Trainer:
         self.step = 0
         self.loss_scale = 256.0
         self.history: list[Iteration] = []
+        self.early: list[dict] = []
 
     def network(self, stage: int, weight_start: int) -> dict:
         return network_uniforms(self.buffers['latents_q'], self.buffers['weights_q'], self.color_mips,
@@ -345,6 +390,8 @@ class Trainer:
             return
         kernel.append_to(self.encoder, *args, **kwargs)
         self.encoder.global_barrier()
+        if self.timing:
+            self.timer.mark(self.encoder, kernel.name)
 
     def prepare_network(self, half: int) -> None:
         """The weight set from ``half`` in FP16 for the cooperative-vector kernels, gradient slots cleared.
@@ -371,8 +418,10 @@ class Trainer:
 
     def record_step(self) -> None:
         """Records the next step into ``self.encoder`` and advances the host state. At the end of an iteration
-        also copies the step's texel losses for ``read_loss``."""
+        also copies the step's texel losses for ``read_loss``; then and after each early step, the loss statistics."""
         s, m, step, end = self.s, self.module, self.step, self.iteration_end()
+        if self.timing:
+            self.timer.mark(self.encoder, 'start')
         freeze_step, fp8_step, int8_step = self.schedule()
         quantize_fp8 = fp8_step < step <= int8_step
         quantize_int8 = step > int8_step
@@ -414,12 +463,14 @@ class Trainer:
 
         if self.loss is not None:
             self.loss.update(self.encoder, step, self.dispatch)
+            if self.timing:
+                self.timer.mark(self.encoder, 'loss_update')
 
         self.step += 1
         if self.step == end:
             self.encoder.copy_buffer(self.loss_readback, 0, self.buffers['texel_loss'], 0, self.loss_readback.size)
-            if self.loss is not None:
-                self.loss.record_stats(self.encoder)
+        if self.loss is not None and (self.step == end or self.step <= s.early_stats):
+            self.loss.record_stats(self.encoder)
 
     def read_loss(self) -> float:
         """Loss of the last step of the last finished iteration; the device must have finished it."""
@@ -427,14 +478,19 @@ class Trainer:
         divisor = self.s.valid_channels if self.loss is None else self.loss.loss_divisor
         return float(F32(loss) / F32(divisor))
 
-    def submit(self, steps: int) -> int:
+    def submit(self, steps: int, timed: bool = False) -> int:
         """Records ``steps`` steps into one command buffer and submits it. Returns its fence value."""
         self.encoder = self.device.create_command_encoder()
+        self.timing = timed
         try:
             for _ in range(steps):
+                start = time.perf_counter()
                 self.record_step()
+                if timed:
+                    self.timer.host += time.perf_counter() - start
         finally:
             encoder, self.encoder = self.encoder, None
+            self.timing = False
         self.fence_value += 1
         self.device.submit_command_buffers([encoder.finish()], signal_fences=[self.fence],
                                            signal_fence_values=[self.fence_value])
@@ -461,16 +517,29 @@ class Trainer:
 
     def run(self, on_iteration: Callable[[Iteration], None] | None = None) -> list[Iteration]:
         """Steps in blocks of ``block_steps`` batches per command buffer, up to ``blocks_in_flight`` queued; the
-        device is waited for only at the end of each iteration, where the loss scale changes."""
+        device is waited for only at the end of each iteration, where the loss scale changes. The first
+        ``early_stats`` steps run one at a time, each followed by its loss statistics in ``early``; so do the
+        ``timing_steps`` steps from ``timing_start``, timed by ``timer``. Neither changes what is trained."""
         block = self.s.block_steps
         while self.step < self.s.steps:
             start, first, end = time.perf_counter(), self.step, self.iteration_end()
             in_flight: list[int] = []
             while self.step < end:
+                if self.step < self.s.early_stats:
+                    self.fence.wait(self.submit(1))
+                    self.early.append(self.loss.read_stats())
+                    continue
+                if self.timer is not None and 0 <= self.step - self.s.timing_start < self.s.timing_steps:
+                    self.fence.wait(self.submit(1, timed=True))
+                    self.timer.finish_step()
+                    continue
+                stop = end
+                if self.timer is not None and self.step < self.s.timing_start:
+                    stop = min(stop, self.s.timing_start)
                 if len(in_flight) == self.s.blocks_in_flight:
                     self.fence.wait(in_flight.pop(0))
-                in_flight.append(self.submit(min(block, end - self.step)))
-            self.fence.wait(in_flight[-1])
+                in_flight.append(self.submit(min(block, stop - self.step)))
+            self.fence.wait(self.fence_value)
             self.finish_iteration(start, end - first, on_iteration)
         return self.history
 

@@ -330,15 +330,16 @@ class TrainingPhaseRuntime:
 
     def prune_or_resize_if_needed(self):
         scheduled_num_instances = self._current_scheduled_num_instances()
-        if scheduled_num_instances < self.neural_model.num_instances:
+        pruned = scheduled_num_instances < self.neural_model.num_instances
+        if pruned:
             self.latest_instance_losses = self.neural_model.prune_instances(
                 scheduled_num_instances,
                 self.latest_instance_losses,
             )
             self.optimizer.prune_models(set(self.neural_model.active_training_models()))
 
-        scheduled_batch_size = self._current_scheduled_batch_size()
-        if scheduled_batch_size != self.batch_size:
+        # Launch shape, loss and gradient buffers and the model buffer depend on the instance count too.
+        if pruned or self._current_scheduled_batch_size() != self.batch_size:
             self._resize_buffers()
 
     def update_instance_losses(self, instance_losses: np.ndarray) -> None:

@@ -11,8 +11,9 @@ which sets the NTC loss scale. Texel runs follow the RTNAM training level pdf.
 Samples: directions as the dense data generator, the reference BSDF prefiltered for the level (one evaluation at
 mip 0), encoder inputs at the texel center and level, no color augmentation.
 
-E and D are an RTNAM model of one instance built from ``config`` (its seeds), trained by the RTNAM deterministic
-Adam stack with its loss scale and cosine schedule over the run's steps, one update after each NTC update. The
+E and D are an RTNAM model of one instance built from ``config`` (its seeds), with the parameters of the
+checkpoint ``start`` (``model.json``) when given, trained by the RTNAM deterministic Adam stack with its loss scale
+and cosine schedule over the run's steps, one update after each NTC update. The
 backward pass is seeded with that loss scale over the batch; the gradient with respect to ``z_N`` is rescaled to the
 NTC loss scale before the NTC backward.
 """
@@ -20,6 +21,7 @@ NTC loss scale before the NTC backward.
 from __future__ import annotations
 
 import copy
+import json
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -46,6 +48,17 @@ def joint_config(config: dict, batch: int) -> dict:
     if not config['training'].get('deterministic', False):
         raise ValueError('joint training needs the deterministic RTNAM optimizer')
     return config
+
+
+def load_encoder_decoder(model: Any, model_json: Path) -> None:
+    """E and D parameters of a one-instance RTNAM checkpoint into the one-instance ``model``."""
+    checkpoint = json.loads(Path(model_json).read_text(encoding='utf-8'))
+    for name in ('encoder', 'decoder'):
+        (instance,) = getattr(model, name).instances
+        entry = checkpoint[name]
+        if entry.get('_type_name') != instance.type_name:
+            raise ValueError(f'{model_json}: {name} type {entry.get("_type_name")}, expected {instance.type_name}')
+        instance.load_checkpoint_params(entry['_params'])
 
 
 class JointSamples:
@@ -89,7 +102,8 @@ class JointLoss:
     loss_divisor = 1
 
     def __init__(self, device: spy.Device, config: dict, reference_materials: Any, batch: int, steps: int,
-                 link_weight: float, warmup: int = 0, chunk: int = 256, network_dtype: str = 'half'):
+                 link_weight: float, warmup: int = 0, chunk: int = 256, network_dtype: str = 'half',
+                 start: Path | None = None):
         """``network_dtype`` of E and D: ``half`` (CoopVec, training) or ``float`` (gradient checks)."""
         import neuralnetworks as nn
         from model import NeuralModel
@@ -109,6 +123,8 @@ class JointLoss:
 
         self.rtnam_module = spy.Module.load_from_file(device, 'training/train.slang')
         self.model = NeuralModel(self.rtnam_module, self.config, reference_materials, getattr(nn.Real, network_dtype))
+        if start is not None:
+            load_encoder_decoder(self.model, start)
         self.model.start_training(self.model.encoder)
         self.model.start_training(self.model.decoder)
         optimizer = self.config['training']['optimizer']
