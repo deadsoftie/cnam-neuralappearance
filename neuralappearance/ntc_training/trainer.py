@@ -12,7 +12,9 @@ L2 against a reference pyramid; its gradient reaches the network output without 
 scale, as in the SDK. A ``loss`` object replaces it (``TexelLoss``): it chooses the color mip
 distribution of the texel runs, fills its samples for the batch texels, runs the per-texel kernel
 whose output gradient reaches ``backward_texel`` the same way, and records its own update after the
-NTC update of the step.
+NTC update of the step. The NTC side gets no gradient during the loss's ``warmup`` steps; its Adam bias
+correction counts steps from the first step after them; its learning-rate and quantization schedules follow
+the steps of the run.
 """
 
 from __future__ import annotations
@@ -89,6 +91,8 @@ class TexelLoss(Protocol):
     """Loss of the trainer in place of the SDK L2. ``dispatch`` records a kernel into the step's command buffer."""
 
     loss_divisor: float
+    warmup: int
+    """Steps at the start of the run whose NTC gradient is zero."""
 
     def cdf(self, color_mips: Sequence[ColorMip]) -> list[float]:
         """Color mip cdf of the texel runs, 16 entries. Called once, by the trainer, with its color mips."""
@@ -306,6 +310,11 @@ class Trainer:
             raise ValueError('early statistics need a loss and at most the run steps')
         if not 0 <= settings.timing_start <= settings.timing_start + settings.timing_steps <= settings.steps:
             raise ValueError('timed steps outside the run')
+        if settings.timing_steps and settings.early_stats > settings.timing_start:
+            raise ValueError('early statistics overlap the timed steps')
+        self.ntc_start = 0 if loss is None else loss.warmup
+        if not 0 <= self.ntc_start <= settings.steps:
+            raise ValueError(f'warm-up of {self.ntc_start} steps outside the run')
         self.timer = Timer(device) if settings.timing_steps else None
         self.timing = False
         self.encoder = None
@@ -478,16 +487,17 @@ class Trainer:
         self.dispatch(m.ntc_weight_chunk, self.state_fields, spy.grid((self.batch // s.chunk, NUM_PARAMS)))
         self.dispatch(m.ntc_weight_sum, self.state_fields, spy.grid((NUM_PARAMS,)))
 
+        adam_step = max(step - self.ntc_start, 0) + 1
         network_lr = cosine(step, s.network_learning_rate, s.steps)
         self.dispatch(m.ntc_network_adam, self.state_fields,
-                      adam_constants(s, self.loss_scale, step + 1, network_lr, self.rng.next_uint32(), half),
+                      adam_constants(s, self.loss_scale, adam_step, network_lr, self.rng.next_uint32(), half),
                       spy.grid((NUM_PARAMS,)))
         if step == freeze_step:
             self.dispatch(m.ntc_freeze, self.state_fields, spy.grid((self.total_pixels * self.num_features,)))
         elif step < freeze_step:
             grid_lr = cosine(step, s.grid_learning_rate, s.steps)
             self.dispatch(m.ntc_latent_adam, self.network(stage, half), self.state_fields,
-                          adam_constants(s, self.loss_scale, step + 1, grid_lr, self.rng.next_uint32(), 0),
+                          adam_constants(s, self.loss_scale, adam_step, grid_lr, self.rng.next_uint32(), 0),
                           spy.grid((self.num_features // 2, self.total_pixels)))
 
         if self.loss is not None:
