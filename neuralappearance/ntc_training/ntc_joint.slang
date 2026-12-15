@@ -4,6 +4,7 @@
 // BSDF decoder. Per batch texel: the NTC latent z_N at the texel center, the
 // encoder latent z_E from the material parameters there, the BSDF loss of the
 // decoder on both and the link between them, all in one backward pass. The
+// link holds z_E constant: it trains the NTC side only. The
 // gradient with respect to z_N reaches the NTC outputs as the SDK's L2 gradient
 // does, without the channel mapping scale.
 import slangpy;
@@ -94,7 +95,7 @@ float joint_loss<
     [ForceUnroll]
     for (int c = 0; c < NtcLatents; ++c)
     {
-        let d = z_n[c] - z_e[c];
+        let d = z_n[c] - detach(z_e[c]);
         link += d * d / js.variance[c];
         js.z_e[t * NtcLatents + c] = detach(z_e[c]);
     }

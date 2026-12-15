@@ -5,9 +5,10 @@
 ``L = L_bsdf(D(z_N)) + L_bsdf(D(z_E)) + link_weight * link(z_N, z_E)`` per batch texel. ``z_N`` is the NTC latent at
 the texel center, ``z_E`` the RTNAM encoder's latent from the material parameters there, D the RTNAM BSDF decoder.
 The link is the mean over channels of ``(z_N - z_E)^2 / v``, ``v`` the per-channel sample variance of ``z_E`` over
-the previous step's batch, floored at 1e-4, 1 at the first step. The first ``warmup`` steps train ``L_bsdf(D(z_E))``
-alone, so the NTC grids and decode network get no gradient; ``texel_loss`` still holds ``L_N + link_weight * link``,
-which sets the NTC loss scale. Texel runs follow the RTNAM training level pdf.
+the previous step's batch, floored at 1e-4, 1 at the first step; ``z_E`` is a constant in the link, which trains
+the NTC grids and decode network toward it and gives the encoder no gradient. The first ``warmup`` steps train
+``L_bsdf(D(z_E))`` alone, so the NTC grids and decode network get no gradient; ``texel_loss`` still holds
+``L_N + link_weight * link``, which sets the NTC loss scale. Texel runs follow the RTNAM training level pdf.
 Samples: directions as the dense data generator, the reference BSDF prefiltered for the level (one evaluation at
 mip 0), encoder inputs at the texel center and level, no color augmentation.
 
