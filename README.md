@@ -192,6 +192,12 @@ for comparison.
 
 Checkpoint folders are named by training iteration.
 
+`NeuralMaterialVisualizer` also takes up to four `PanelSource` entries: the
+reference material or a checkpoint's model, whose latent texture a callable may
+replace. The render window then shows them one at a time or side by side, and
+the BSDF plot follows the panel selected in its `Panel` box or clicked in the
+render window.
+
 ## Contributing
 
 This project is currently not accepting contributions.
