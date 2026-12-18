@@ -3,6 +3,8 @@
 
 import argparse
 import copy
+import dataclasses
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,7 @@ import slangpy as spy
 from datagen import ReferenceMaterials, create_aux_data_generator
 from falcor2.editor.camera_controller import CameraController
 from model import NeuralModel, NeuralModelCheckpoint
+from model.ntc_texture import NtcTexture
 from neuralnetworks import utils as nn_utils
 from rendering.hybrid.hybrid_pathtracer import HybridPathTracer
 from rendering.hybrid.resample_helper import ResampleHelper
@@ -24,6 +27,33 @@ from util.math_helpers import udim_offset
 from util.orbit_camera_controller import OrbitCameraController
 
 _FALCOR2_ROOT = Path(__file__).resolve().parent.parent / 'external' / 'falcor2'
+MAX_PANELS = 4
+
+
+@dataclasses.dataclass
+class PanelSource:
+    """One view of the render window: the reference material when ``checkpoint`` is
+    None, else the model of ``checkpoint`` with its latent texture replaced by
+    ``latent(device)`` when ``latent`` is given."""
+
+    label: str
+    checkpoint: str | None = None
+    latent: Callable[[spy.Device], Any] | None = None
+
+
+@dataclasses.dataclass
+class Panel:
+    """A loaded view: its model (None for the reference) and the scene it renders."""
+
+    label: str
+    model: NeuralModelCheckpoint | None
+    scene: f2.Scene
+    path_tracer: HybridPathTracer
+    material: NeuralMaterial | None
+
+
+def _target_layout(model: NeuralModelCheckpoint) -> list[tuple[str, int, int]]:
+    return [(target.name, target.offset, target.size) for target in model.aux.targets]
 
 
 def _resolve_checkpoint_paths(checkpoint: str) -> tuple[Path, Path]:
@@ -107,12 +137,9 @@ class AppWindow:
                 return True
 
             if event.key == spy.KeyCode.space:
-                # Toggle between neural-only and reference-only views. The UI
-                # control also provides the side-by-side view.
-                if self.vis.view_mode == 2:
-                    self.vis.set_view_mode(0)
-                else:
-                    self.vis.set_view_mode(1 - self.vis.view_mode)
+                # Steps through the single-panel views. The UI control also
+                # provides the side-by-side view.
+                self.vis.set_view_mode(self.vis.next_single_view())
                 return True
 
             if event.key == spy.KeyCode.left:
@@ -172,10 +199,13 @@ class BsdfPlotAppWindow(AppWindow):
         self.window.title = 'BRDF plot'
         self.window.on_keyboard_event = self.on_keyboard_event
         self.window.on_mouse_event = self.on_mouse_event
-        self.ui_window.size = spy.float2(430, 230)
+        self.ui_window.size = spy.float2(430, 260)
         self.redraw = True
 
         self.plot_bsdf_neural = self.vis.module_neural.plot_bsdf_neural
+        self.plot_bsdf_ntc = (
+            self.vis.module_ntc.plot_bsdf_ntc if self.vis.module_ntc is not None else None
+        )
         self.plot_bsdf_reference = (
             self.vis.module_reference.plot_bsdf_reference.as_func()
             .type_conformances(self.vis.reference_materials.conformances)
@@ -183,6 +213,13 @@ class BsdfPlotAppWindow(AppWindow):
         )
 
         # UI.
+        self.panel_combobox = spy.ui.ComboBox(
+            self.ui_window,
+            'Panel',
+            value=0,
+            items=[panel.label for panel in self.vis.panels],
+            callback=lambda idx: self.vis.set_plot_panel(idx),
+        )
         self.theta_slider = spy.ui.SliderFloat(
             self.ui_window,
             'Theta_i',
@@ -241,14 +278,11 @@ class BsdfPlotAppWindow(AppWindow):
                 call_id=spy.call_id(), resolution=res, color=self.output_texture, _append_to=cmd
             )
 
-            if self.vis.show_neural:
-                latents = self.vis.neural_model.latent_texture
-                decoder = self.vis.neural_model.decoder
+            model = self.vis.panels[self.vis.plot_panel].model
+            if model is not None:
                 checkpoint_material = self.vis.checkpoint_reference_materials[self.vis.material_idx]
-
-                self.plot_bsdf_neural(
-                    latent_texture=latents,
-                    decoder=decoder,
+                arguments = dict(
+                    decoder=model.decoder,
                     material_id=checkpoint_material.id,
                     mip_level=mip_level,
                     selected_uv=self.vis.uv,
@@ -256,6 +290,10 @@ class BsdfPlotAppWindow(AppWindow):
                     color=self.output_texture,
                     _append_to=cmd,
                 )
+                if isinstance(model.latent_texture, NtcTexture):
+                    self.plot_bsdf_ntc(latent_texture=model.latent_texture.get_this(), **arguments)
+                else:
+                    self.plot_bsdf_neural(latent_texture=model.latent_texture, **arguments)
             else:
                 num_prefilter_samples = 1 if mip_level == 0 else self.vis.num_prefilter_samples
                 self.plot_bsdf_reference(
@@ -406,47 +444,16 @@ class RenderAppWindow(AppWindow):
         self.orbit_controller.move_speed *= 0.1
         self.use_orbit = False
 
-        # Half-resolution buffers for side-by-side (1:1 aspect per panel).
-        half_w = self.window.width // 2
-        self.sbs_tensors = [
-            spy.Tensor.empty(self.device, shape=(self.window.height, half_w), dtype=spy.float4),
-            spy.Tensor.empty(self.device, shape=(self.window.height, half_w), dtype=spy.float4),
-        ]
-        self.sbs_accumulators = [
-            GpuAccumulator(self.device, half_w, self.window.height, self.vis.utils_module),
-            GpuAccumulator(self.device, half_w, self.window.height, self.vis.utils_module),
-        ]
-
-        # Full-resolution tensors for single-view modes.
-        self.neural_tensor = spy.Tensor.empty(
-            self.device,
-            shape=(self.window.height, self.window.width),
-            dtype=spy.float4,
-        )
-        self.ref_tensor = spy.Tensor.empty(
-            self.device,
-            shape=(self.window.height, self.window.width),
-            dtype=spy.float4,
-        )
-        self.neural_accum = GpuAccumulator(
-            self.device,
-            self.window.width,
-            self.window.height,
-            self.vis.utils_module,
-        )
-        self.ref_accum = GpuAccumulator(
-            self.device,
-            self.window.width,
-            self.window.height,
-            self.vis.utils_module,
-        )
+        # Image and accumulator per (panel, panel width): a panel shown alone
+        # renders at the window width, side by side at an equal share of it.
+        self.buffers: dict[tuple[int, int], tuple[spy.Tensor, GpuAccumulator]] = {}
 
         # UI.
         self.view_combobox = spy.ui.ComboBox(
             self.ui_window,
             'View',
             value=self.vis.view_mode,
-            items=['Neural only', 'Reference only', 'Side-by-side'],
+            items=self.vis.view_names,
             callback=lambda idx: self.vis.set_view_mode(idx),
         )
         self.signal_combobox = spy.ui.ComboBox(
@@ -519,28 +526,21 @@ class RenderAppWindow(AppWindow):
         self.active_camera_controller.handle_mouse_event(event)
 
         if event.type == spy.MouseEventType.button_down:
-            # Split pointer coordinates across the side-by-side view.
-            if self.vis.view_mode == 2:
-                half_w = self.window.width // 2
-                use_neural = event.pos.x >= half_w
-                pixel = spy.float2(event.pos.x - (half_w if use_neural else 0), event.pos.y)
-                self.camera.width = half_w
-                self.camera.recompute()
-            else:
-                use_neural = self.vis.show_neural
-                pixel = event.pos
-            scene = self.vis.scene_for(use_neural)
+            indices = self.vis.visible_panels()
+            width = self.window.width // len(indices)
+            slot = min(int(event.pos.x) // width, len(indices) - 1)
+            panel_idx = indices[slot]
+            panel = self.vis.panels[panel_idx]
+            pixel = spy.float2(event.pos.x - slot * width, event.pos.y)
 
-            reference_id = self.vis.reference_materials[self.vis.material_idx].backend_id
-            neural_id = int(self.vis.neural_material.material_id)
+            self.camera.width = width
+            self.camera.recompute()
+            valid, material_id, uv, wi = self.trace_ray(pixel, panel.scene)
+            self.camera.width = self.window.width
+            self.camera.recompute()
 
-            valid, material_id, uv, wi = self.trace_ray(pixel, scene)
-
-            if self.vis.view_mode == 2:
-                self.camera.width = self.window.width
-                self.camera.recompute()
-
-            if valid and (material_id == reference_id or material_id == neural_id):
+            self.vis.set_plot_panel(panel_idx)
+            if valid and material_id == self.vis.panel_material_id(panel):
                 self.vis.set_uv(uv)
                 sph = self.vis.module.cartesian_to_spherical_rad(wi)
                 self.vis.set_theta_i(sph.x)
@@ -549,8 +549,7 @@ class RenderAppWindow(AppWindow):
     def update(self, dt) -> None:
         super().update(dt)
 
-        side_by_side = self.vis.view_mode == 2
-        if side_by_side:
+        if self.vis.view_mode == len(self.vis.panels):
             self.ui_window.position = spy.float2(10, 10)
 
         if self.active_camera_controller.update(dt):
@@ -562,82 +561,56 @@ class RenderAppWindow(AppWindow):
         self.frame += 1
 
     def _update_render(self) -> None:
-        side_by_side = self.vis.view_mode == 2
-        half_w = self.window.width // 2
+        indices = self.vis.visible_panels()
+        width = self.window.width // len(indices)
 
         if self.reset_accumulation:
-            for acc in self.sbs_accumulators:
-                acc.reset()
-            self.neural_accum.reset()
-            self.ref_accum.reset()
+            for _, accum in self.buffers.values():
+                accum.reset()
             self.frame = 0
             self.reset_accumulation = False
 
         material = self.vis.reference_materials[self.vis.material_idx]
-        self.vis.hybrid_pt_neural.set_target_material(None, 0)
-        self.vis.hybrid_pt_ref.set_target_material(None, material.texture_resolution)
+        for panel in self.vis.panels:
+            resolution = 0 if panel.model is not None else material.texture_resolution
+            panel.path_tracer.set_target_material(None, resolution)
 
-        if side_by_side:
-            prev_w = self.camera.width
-            self.camera.width = half_w
-            self.camera.recompute()
-
-            for hpt, tensor, accum, x_offset, neural in [
-                (self.vis.hybrid_pt_ref, self.sbs_tensors[0], self.sbs_accumulators[0], 0, False),
-                (
-                    self.vis.hybrid_pt_neural,
-                    self.sbs_tensors[1],
-                    self.sbs_accumulators[1],
-                    half_w,
-                    True,
-                ),
-            ]:
-                self._render_signal(hpt, tensor, neural)
-                accum.update_and_output(tensor, tensor)
-                self.vis.resample_helper.resample(
-                    tensor,
-                    self.output_texture,
-                    output_pos=spy.uint2(x_offset, 0),
-                    output_size=spy.uint2(half_w, self.output_texture.height),
-                )
-
-            self.camera.width = prev_w
-            self.camera.recompute()
-        elif self.vis.show_neural:
-            self._render_signal(self.vis.hybrid_pt_neural, self.neural_tensor, True)
-            self.neural_accum.update_and_output(self.neural_tensor, self.neural_tensor)
+        prev_w = self.camera.width
+        self.camera.width = width
+        self.camera.recompute()
+        for slot, panel_idx in enumerate(indices):
+            tensor, accum = self._buffers(panel_idx, width)
+            self._render_signal(self.vis.panels[panel_idx], tensor)
+            accum.update_and_output(tensor, tensor)
             self.vis.resample_helper.resample(
-                self.neural_tensor,
+                tensor,
                 self.output_texture,
-                output_pos=spy.uint2(0, 0),
-                output_size=spy.uint2(self.window.width, self.window.height),
+                output_pos=spy.uint2(slot * width, 0),
+                output_size=spy.uint2(width, self.output_texture.height),
             )
-        else:
-            self._render_signal(self.vis.hybrid_pt_ref, self.ref_tensor, False)
-            self.ref_accum.update_and_output(self.ref_tensor, self.ref_tensor)
-            self.vis.resample_helper.resample(
-                self.ref_tensor,
-                self.output_texture,
-                output_pos=spy.uint2(0, 0),
-                output_size=spy.uint2(self.window.width, self.window.height),
-            )
+        self.camera.width = prev_w
+        self.camera.recompute()
 
-    def _render_signal(
-        self,
-        path_tracer: HybridPathTracer,
-        output: spy.Tensor,
-        neural: bool,
-    ) -> None:
+    def _buffers(self, panel_idx: int, width: int) -> tuple[spy.Tensor, GpuAccumulator]:
+        key = (panel_idx, width)
+        if key not in self.buffers:
+            height = self.window.height
+            tensor = spy.Tensor.empty(self.device, shape=(height, width), dtype=spy.float4)
+            accum = GpuAccumulator(self.device, width, height, self.vis.utils_module)
+            self.buffers[key] = (tensor, accum)
+        return self.buffers[key]
+
+    def _render_signal(self, panel: Panel, output: spy.Tensor) -> None:
         if self.vis.signal_idx == 0:
-            path_tracer.render(
+            panel.path_tracer.render(
                 self.camera,
                 output,
                 self.frame,
                 self.vis.mip_level,
-                neural,
+                panel.model is not None,
             )
         else:
-            self.vis.render_aux_signal(self.camera, output, self.frame, neural)
+            self.vis.render_aux_signal(self.camera, output, self.frame, panel)
 
     def trace_ray(self, pixel: spy.float2, scene) -> tuple[bool, int, spy.float2, spy.float3]:
         """Trace a ray through pixel for UV/direction picking."""
@@ -661,16 +634,22 @@ class RenderAppWindow(AppWindow):
 class NeuralMaterialVisualizer:
     """Load a checkpoint and coordinate its render, BSDF, and UV windows.
 
-    Reference and neural materials use separate scenes so both can accumulate
-    independently and be presented side by side with matching view settings.
+    The render window shows panels: by default the reference material and the
+    checkpoint's model, or the ``panels`` given (1 to ``MAX_PANELS``). Every
+    neural panel has its own scene so all panels accumulate independently and
+    can be presented side by side with matching view settings. ``checkpoint``
+    sets the materials, model configuration and mip count; every panel model
+    must have the same mip count. ``include_paths`` are added to the compiler
+    include paths, for example the NTC SDK shaders that ``NtcTexture`` latents
+    need.
     """
 
     show_ui: bool = True
 
-    # View modes are
-    # 0: neural only 1: reference only, and 2: reference/neural split.
+    # View mode i < len(panels) shows panel i alone; len(panels) shows all
+    # panels side by side.
     view_mode: int = 0
-    show_neural: bool = True
+    plot_panel: int = 0
     material_idx: int = 0
     udim_idx: int = 0
     udim_offset: spy.float2 = spy.float2(0.0)
@@ -686,8 +665,18 @@ class NeuralMaterialVisualizer:
     plot_channel: int
     plot_colormap_idx: int
 
-    def __init__(self, checkpoint: str, assets_paths: str):
+    def __init__(
+        self,
+        checkpoint: str,
+        assets_paths: str,
+        panels: Sequence[PanelSource] | None = None,
+        include_paths: Sequence[str | Path] = (),
+    ):
         super().__init__()
+        if panels is None:
+            panels = [PanelSource('Reference'), PanelSource('Neural', checkpoint)]
+        if not 1 <= len(panels) <= MAX_PANELS:
+            raise ValueError(f'1 to {MAX_PANELS} panels, got {len(panels)}')
 
         self.device = spy.Device(
             type=spy.DeviceType.vulkan,
@@ -698,6 +687,7 @@ class NeuralMaterialVisualizer:
                     Path(__file__).parent,
                     spy.SHADER_PATH,
                     *nn_utils.slang_include_paths(),
+                    *map(Path, include_paths),
                 ],
                 'disable_warnings': [
                     '41018',  # returning without initializing out parameter 'value'
@@ -733,14 +723,9 @@ class NeuralMaterialVisualizer:
             self.checkpoint_reference_materials,
         )
         neural_model.load_checkpoint(model_path)
-        aux_trained = neural_model.aux is not None and neural_model.aux.status == 'Done'
-        self.neural_model: NeuralModelCheckpoint = neural_model.get_checkpoint()
-
-        aux = self.neural_model.aux if aux_trained else None
-        self.aux_targets = aux.targets if aux is not None else None
-        self.signal_names = ['BSDF']
-        if self.aux_targets is not None:
-            self.signal_names += [target.name.capitalize() for target in self.aux_targets]
+        self._main_model = (model_path.resolve(), neural_model)
+        self.num_mip_levels = neural_model.get_checkpoint().num_mip_levels
+        models = [self._load_panel_model(source, training_module) for source in panels]
 
         # Load reference materials into a native render scene for comparison.
         self.ref_scene = create_testscene(self.device)
@@ -752,6 +737,18 @@ class NeuralMaterialVisualizer:
         )
         assert len(self.reference_materials) == len(self.checkpoint_reference_materials)
 
+        neural = [model for model, _ in models if model is not None]
+        aux_everywhere = bool(neural) and all(
+            trained for model, trained in models if model is not None
+        )
+        same_targets = aux_everywhere and all(
+            _target_layout(model) == _target_layout(neural[0]) for model in neural
+        )
+        self.aux_targets = neural[0].aux.targets if same_targets else None
+        self.signal_names = ['BSDF']
+        if self.aux_targets is not None:
+            self.signal_names += [target.name.capitalize() for target in self.aux_targets]
+
         self.aux_data_generator = None
         if self.aux_targets is not None:
             self.aux_data_generator = create_aux_data_generator(
@@ -762,28 +759,33 @@ class NeuralMaterialVisualizer:
                 neural_model,
             )
 
-        # Separate native scene for the neural material keeps side-by-side
-        # material swaps straightforward.
-        self.neural_scene = create_testscene(self.device)
-        self.neural_material = self.neural_scene.create_material(NeuralMaterial)
-        self.neural_material.name = 'neural_material'
-
-        self.scenes = [self.ref_scene, self.neural_scene]
-
-        self.num_mip_levels = self.neural_model.num_mip_levels
-
         config_max_depth = model_config['checkpoints']['rendering'].get('max_depth', 10)
 
         self.utils_module = spy.Module.load_from_file(self.device, 'falcor2/utils.slang')
         self.resample_helper = ResampleHelper(self.device)
 
-        self.hybrid_pt_neural = HybridPathTracer(self.device)
-        self.hybrid_pt_neural.max_depth = config_max_depth
-        self.hybrid_pt_neural.scene = self.neural_scene
-
         self.hybrid_pt_ref = HybridPathTracer(self.device)
         self.hybrid_pt_ref.max_depth = config_max_depth
         self.hybrid_pt_ref.scene = self.ref_scene
+
+        # Separate native scene per neural panel keeps side-by-side material
+        # swaps straightforward.
+        self.panels: list[Panel] = []
+        self.scenes = [self.ref_scene]
+        for idx, (source, (model, _)) in enumerate(zip(panels, models)):
+            if model is None:
+                reference = Panel(source.label, None, self.ref_scene, self.hybrid_pt_ref, None)
+                self.panels.append(reference)
+                continue
+            scene = create_testscene(self.device)
+            material = scene.create_material(NeuralMaterial)
+            material.name = f'neural_material_{idx}'
+            path_tracer = HybridPathTracer(self.device)
+            path_tracer.max_depth = config_max_depth
+            path_tracer.scene = scene
+            self.panels.append(Panel(source.label, model, scene, path_tracer, material))
+            self.scenes.append(scene)
+        self.view_names = [panel.label for panel in self.panels] + ['Side-by-side']
 
         self.module: Any = spy.Module.load_from_file(self.device, 'visualizer/visualizer.slang')
         self.module_neural: Any = spy.Module.load_from_file(
@@ -793,6 +795,11 @@ class NeuralMaterialVisualizer:
             self.device,
             'visualizer/visualizer_reference.slang',
         )
+        self.module_ntc: Any = None
+        if any(isinstance(model.latent_texture, NtcTexture) for model in neural):
+            self.module_ntc = spy.Module.load_from_file(
+                self.device, 'visualizer/visualizer_ntc.slang'
+            )
         self.module_model: Any = training_module
         self._hit_data_device_module = self.device.load_module(
             'rendering/hybrid/hit_data_extractor.slang'
@@ -809,7 +816,7 @@ class NeuralMaterialVisualizer:
         self.uv_window = UvSpaceAppWindow(self)
 
         self.uv = spy.float2(0.5, 0.5)
-        self.set_view_mode(0)
+        self.set_view_mode(self.first_neural_panel())
         self.set_signal_idx(0)
         self.set_material_idx(0)
         self.set_udim_idx(0)
@@ -824,9 +831,57 @@ class NeuralMaterialVisualizer:
 
         self.timer = spy.Timer()
 
-    def scene_for(self, use_neural: bool):
-        """Return the scene for the given material type."""
-        return self.neural_scene if use_neural else self.ref_scene
+    def _load_panel_model(
+        self, source: PanelSource, training_module: spy.Module
+    ) -> tuple[NeuralModelCheckpoint | None, bool]:
+        """The panel's model (None for the reference) and whether its aux decoder is trained."""
+        if source.checkpoint is None:
+            if source.latent is not None:
+                raise ValueError(f'panel {source.label}: a latent needs a checkpoint')
+            return None, False
+        config_path, model_path = _resolve_checkpoint_paths(source.checkpoint)
+        if model_path.resolve() == self._main_model[0] and source.latent is None:
+            neural_model = self._main_model[1]
+        else:
+            neural_model = NeuralModel(
+                training_module,
+                load_config(config_path),
+                self.checkpoint_reference_materials,
+            )
+            neural_model.load_checkpoint(model_path)
+        aux_trained = neural_model.aux is not None and neural_model.aux.status == 'Done'
+        model = neural_model.get_checkpoint()
+        if source.latent is not None:
+            model = dataclasses.replace(model, latent_texture=source.latent(self.device))
+            aux_trained = False
+        if model.latent_texture.num_mip_levels != self.num_mip_levels:
+            raise ValueError(
+                f'panel {source.label}: {model.latent_texture.num_mip_levels} mip levels, '
+                f'the checkpoint {self.num_mip_levels}'
+            )
+        return model, aux_trained
+
+    def visible_panels(self) -> list[int]:
+        """Indices of the panels shown, left to right."""
+        if self.view_mode == len(self.panels):
+            return list(range(len(self.panels)))
+        return [self.view_mode]
+
+    def first_neural_panel(self) -> int:
+        """Index of the first panel with a model, 0 when every panel is the reference."""
+        return next((i for i, panel in enumerate(self.panels) if panel.model is not None), 0)
+
+    def next_single_view(self) -> int:
+        """View mode that shows the next panel alone; from side by side the first neural one."""
+        if self.view_mode == len(self.panels):
+            return self.first_neural_panel()
+        return (self.view_mode + 1) % len(self.panels)
+
+    def panel_material_id(self, panel: Panel) -> int:
+        """Native material ID of the panel's material in its scene."""
+        if panel.material is not None:
+            return int(panel.material.material_id)
+        return int(self.reference_materials[self.material_idx].backend_id)
 
     def scene_module(self, scene: f2.Scene) -> spy.Module:
         """Return a VisualizerScene module linked against a native scene."""
@@ -851,16 +906,14 @@ class NeuralMaterialVisualizer:
         camera: f2.Camera,
         output: spy.Tensor,
         iteration: int,
-        neural: bool,
+        panel: Panel,
     ) -> None:
         """Render the selected auxiliary signal at primary surface hits."""
         assert self.aux_targets is not None
-        assert self.neural_model.aux is not None
+        assert panel.model is None or panel.model.aux is not None
 
         material = self.reference_materials[self.material_idx]
-        scene = self.scene_for(neural)
-        material_id = int(self.neural_material.material_id) if neural else int(material.backend_id)
-        hit_kernel = self._get_hit_kernel(scene, material_id)
+        hit_kernel = self._get_hit_kernel(panel.scene, self.panel_material_id(panel))
 
         shape = (output.shape[0], output.shape[1])
         buffers = self._aux_hit_buffers.get(shape)
@@ -890,16 +943,16 @@ class NeuralMaterialVisualizer:
             self.num_mip_levels,
             tid=spy.grid(shape),
         )
-        if neural:
+        if panel.model is not None:
             checkpoint_material = self.checkpoint_reference_materials[self.material_idx]
             latents = self.module_model.eval_latent_texture_bilinear_stochastic(
-                self.neural_model.latent_texture,
+                panel.model.latent_texture,
                 checkpoint_material.id,
                 mip_level,
                 uv,
                 texel_sample,
             )
-            values = self.module_model.eval_aux(self.neural_model.aux, latents, wi)
+            values = self.module_model.eval_aux(panel.model.aux, latents, wi)
         else:
             assert self.aux_data_generator is not None
             values = self.aux_data_generator.eval_reference(
@@ -932,11 +985,11 @@ class NeuralMaterialVisualizer:
                 + [spy.Module(required) for required in scene.requirements.modules],
             )
             constants = {
-                'MAX_DEPTH': self.hybrid_pt_neural.max_depth,
-                'ENABLE_NEE': self.hybrid_pt_neural.enable_nee,
-                'ENABLE_MIS': self.hybrid_pt_neural.enable_mis,
-                'ENABLE_EMISSIVE_TRIANGLES': self.hybrid_pt_neural.enable_emissive_triangles,
-                'ENABLE_ENV_MAP': self.hybrid_pt_neural.enable_env_map,
+                'MAX_DEPTH': self.hybrid_pt_ref.max_depth,
+                'ENABLE_NEE': self.hybrid_pt_ref.enable_nee,
+                'ENABLE_MIS': self.hybrid_pt_ref.enable_mis,
+                'ENABLE_EMISSIVE_TRIANGLES': self.hybrid_pt_ref.enable_emissive_triangles,
+                'ENABLE_ENV_MAP': self.hybrid_pt_ref.enable_env_map,
                 'TARGET_MATERIAL_ID': material_id,
             }
             kernel = module.extract_hit_data.constants(constants).type_conformances(
@@ -953,12 +1006,11 @@ class NeuralMaterialVisualizer:
         checkpoint_mat = self.checkpoint_reference_materials[self.material_idx]
         prepare_scene_material(self.ref_scene, ref_mat.falcor2_handle)
 
-        self.neural_material.configure(
-            self.device,
-            self.neural_model,
-            checkpoint_mat.id,
-        )
-        prepare_scene_material(self.neural_scene, self.neural_material)
+        for panel in self.panels:
+            if panel.material is None:
+                continue
+            panel.material.configure(self.device, panel.model, checkpoint_mat.id)
+            prepare_scene_material(panel.scene, panel.material)
         self._scene_module_cache.clear()
         self._hit_kernel_cache.clear()
 
@@ -968,17 +1020,20 @@ class NeuralMaterialVisualizer:
         self.plot_window.ui_window.visible = show_ui
         self.uv_window.ui_window.visible = show_ui
 
-    def set_show_neural(self, show_neural: bool) -> None:
-        self.show_neural = show_neural
-        self.view_mode = 0 if show_neural else 1
-        self.apply_view_mode()
-
     def set_view_mode(self, view_mode: int) -> None:
-        view_mode = max(0, min(2, view_mode))
-        self.view_mode = view_mode
-        self.show_neural = view_mode != 1
+        self.view_mode = max(0, min(len(self.panels), view_mode))
+        if self.view_mode < len(self.panels):
+            self.set_plot_panel(self.view_mode)
         self.apply_view_mode()
         self.render_window.reset_accumulation = True
+
+    def set_plot_panel(self, panel_idx: int) -> None:
+        self.plot_panel = panel_idx % len(self.panels)
+        panel = self.panels[self.plot_panel]
+        self.render_window.num_prefilter_samples_slider.enabled = panel.model is None
+        self.plot_window.panel_combobox.value = self.plot_panel
+        self.plot_window.window.title = f'BRDF plot: {panel.label}'
+        self.plot_window.redraw = True
 
     def set_signal_idx(self, signal_idx: int) -> None:
         self.signal_idx = max(0, min(len(self.signal_names) - 1, signal_idx))
@@ -987,18 +1042,13 @@ class NeuralMaterialVisualizer:
         self.render_window.reset_accumulation = True
 
     def apply_view_mode(self) -> None:
-        tag = self.render_title
-        plot_tag = 'Neural' if self.show_neural else 'Reference'
-        self.render_window.window.title = f'Rendering preview: {tag}'
+        self.render_window.window.title = f'Rendering preview: {self.render_title}'
         self.render_window.view_combobox.value = self.view_mode
-        self.render_window.num_prefilter_samples_slider.enabled = not self.show_neural
-        self.plot_window.window.title = f'BRDF plot: {plot_tag}'
-        self.plot_window.redraw = True
 
     @property
     def render_title(self) -> str:
-        view_titles = ('Neural', 'Reference', 'Reference | Neural')
-        return f'{view_titles[self.view_mode]} - {self.signal_names[self.signal_idx]}'
+        labels = ' | '.join(self.panels[i].label for i in self.visible_panels())
+        return f'{labels} - {self.signal_names[self.signal_idx]}'
 
     def set_material_idx(self, material_idx: int) -> None:
         material_idx = material_idx % len(self.reference_materials)
